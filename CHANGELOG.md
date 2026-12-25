@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-25
+
 ### Added
 - Optional `--play` interactive mode to steer K.C. with the arrow keys (no
   WASD), supporting buffered turns and instant 180-degree reversals. In
