@@ -19,6 +19,7 @@ struct AppArgs {
     speed: f32,
     exit_keyboard: bool,
     exit_mouse: bool,
+    play_mode: bool,
     start_sequence: StartSequence,
     show_info: bool,
     show_help: bool,
@@ -40,6 +41,7 @@ where
     let mut speed = 1.0f32;
     let mut only_keyboard = false;
     let mut only_mouse = false;
+    let mut play_mode = false;
     let mut start_sequence = StartSequence::Game;
     let mut show_info = false;
     let mut show_help = false;
@@ -68,6 +70,9 @@ where
             }
             "--game" => {
                 start_sequence = StartSequence::Game;
+            }
+            "--play" => {
+                play_mode = true;
             }
             "--sequence" | "--mode" => {
                 if i + 1 < args.len() {
@@ -120,10 +125,15 @@ where
         i += 1;
     }
 
-    let (exit_keyboard, exit_mouse) = match (only_keyboard, only_mouse) {
-        (true, false) => (true, false),
-        (false, true) => (false, true),
-        _ => (true, true),
+    let (exit_keyboard, exit_mouse) = if play_mode {
+        // In --play mode, arrow keys control KC and mouse movement is ignored unless --mouse is passed.
+        (false, only_mouse)
+    } else {
+        match (only_keyboard, only_mouse) {
+            (true, false) => (true, false),
+            (false, true) => (false, true),
+            _ => (true, true),
+        }
     };
 
     AppArgs {
@@ -132,6 +142,7 @@ where
         speed,
         exit_keyboard,
         exit_mouse,
+        play_mode,
         start_sequence,
         show_info,
         show_help,
@@ -168,6 +179,7 @@ fn print_help() {
     );
     println!("    --intermission, --cutscene Start with the intermission animation sequence");
     println!("    --game                     Start with the game sequence (default)");
+    println!("    --play                     Take manual control of K.C. with the arrow keys");
     println!(
         "    --sequence <MODE>          Select starting sequence: game (default), intermission"
     );
@@ -175,6 +187,7 @@ fn print_help() {
     println!("EXIT:");
     println!("    Press any key or move the mouse to exit the screensaver.");
     println!("    Use --keyboard or --mouse to restrict the exit trigger.");
+    println!("    In --play mode, use arrow keys to steer and Esc, q, or Ctrl+C to exit.");
 }
 
 fn print_info(detected: ColorMode) {
@@ -218,7 +231,9 @@ fn main() -> io::Result<()> {
     let mut canvas = Canvas::new(term_cols, term_rows);
     let mut sim =
         ChaseSimulation::new_with_sequence(canvas.width, canvas.height, args.start_sequence);
-    let mut watcher = InputWatcher::new(args.exit_keyboard, args.exit_mouse);
+    sim.set_player_mode(args.play_mode);
+    let mut watcher =
+        InputWatcher::new_with_play_mode(args.exit_keyboard, args.exit_mouse, args.play_mode);
 
     let frame_duration = Duration::from_micros(1_000_000 / args.fps);
     let mut last_frame = Instant::now();
@@ -226,16 +241,23 @@ fn main() -> io::Result<()> {
 
     loop {
         let frame_start = Instant::now();
-        let dt = (frame_start - last_frame).as_secs_f32().min(0.1);
-        last_frame = frame_start;
 
-        // Poll for input events or exit signals
-        // Remaining time in frame budget for poll timeout
+        // Poll for input events or exit signals (cap burst drain per frame)
         let poll_budget = frame_duration.saturating_sub(frame_start.elapsed());
-        if let Some(event) = watcher.poll_event(poll_budget)? {
+        let mut next_timeout = poll_budget;
+        let mut should_exit = false;
+        for _ in 0..16 {
+            let Some(event) = watcher.poll_event(next_timeout)? else {
+                break;
+            };
+            next_timeout = Duration::ZERO;
             match event {
                 PollResult::Exit(_reason) => {
+                    should_exit = true;
                     break;
+                }
+                PollResult::Move(dir) => {
+                    sim.set_player_direction(dir);
                 }
                 PollResult::Resize(cols, rows) => {
                     let cols = cols.max(20);
@@ -248,6 +270,14 @@ fn main() -> io::Result<()> {
                 PollResult::Ignored => {}
             }
         }
+        if should_exit {
+            break;
+        }
+
+        // Compute dt right before simulation step for steady pacing after input polling
+        let now = Instant::now();
+        let dt = (now - last_frame).as_secs_f32().min(0.1);
+        last_frame = now;
 
         // Advance simulation physics and state machine
         sim.update(dt * args.speed);
@@ -373,5 +403,19 @@ mod tests {
             version_string(),
             format!("kcchase {}", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn test_play_flag_defaults_and_mouse_override() {
+        let args = parse_args_from(vec!["kcchase", "--play"]);
+        assert!(args.play_mode);
+        assert!(!args.exit_keyboard);
+        assert!(!args.exit_mouse);
+        assert_eq!(args.start_sequence, StartSequence::Game);
+
+        let args_mouse = parse_args_from(vec!["kcchase", "--play", "--mouse"]);
+        assert!(args_mouse.play_mode);
+        assert!(!args_mouse.exit_keyboard);
+        assert!(args_mouse.exit_mouse);
     }
 }

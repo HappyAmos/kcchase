@@ -10,7 +10,8 @@ Magnavox Odyssey² / Philips Videopac game **K.C. Munchkin!** (1981).
 Pretty much a screensaver game that plays itself. Includes cut-
 scene after KC dies twice to clear the screen for a bit, then
 resumes game mode. Score tallies, but is not written to disk, so 
-hi-score starts at 0 on each launch.
+hi-score starts at 0 on each launch. Pass `--play` to take manual control
+with the arrow keys.
 
 ## Features
 
@@ -112,12 +113,31 @@ OPTIONS:
     -m, --mouse              Exit on mouse movement only (ignores keyboard, except Ctrl+C/Esc)
     --intermission, --cutscene Start with the intermission animation sequence
     --game                     Start with the game sequence (default)
+    --play                     Take manual control of K.C. with the arrow keys
     --sequence <MODE>          Select starting sequence: game (default), intermission
 
 EXIT:
     Press any key or move the mouse to exit the screensaver.
     Use --keyboard or --mouse to restrict the exit trigger.
+    In --play mode, use arrow keys to steer and Esc, q, or Ctrl+C to exit.
 ```
+
+### Interactive Play Mode
+
+Run `kcchase --play` to take manual control of K.C. instead of watching the AI:
+
+- **Controls**: Use the arrow keys (`Up`, `Down`, `Left`, `Right`) only. WASD
+  keys are not supported.
+- **Steering**: Turn presses are buffered for the next open turn, and pressing
+  the opposite arrow key reverses direction immediately mid-corridor or inside
+  warp tunnels. K.C. stops at walls when no valid turn is queued.
+- **Exit**: Press `Esc`, `q` (or `Q`), or `Ctrl+C` to exit. Other keypresses
+  are ignored even if `-k` or `--keyboard` is passed. Mouse movement and clicks
+  are ignored unless you also pass `-m` or `--mouse`.
+- **Sequence & Intermissions**: `--game` remains the starting-sequence flag
+  (default). Combining `--play` with `--intermission`, `--cutscene`, or
+  `--sequence intermission` starts with the intermission cutscene. In `--play`
+  mode, intermission cutscenes are limited to 2 cycles instead of 6.
 
 ### Screensaver Anti-Burn-In & Intermission Sequence
 
@@ -127,8 +147,12 @@ To protect CRT and modern displays against screen burn, `kcchase` features:
 - **Horizontal Chase Cutscenes**: Scaled-up sprites cross horizontally in alternating sweeps:
   - K.C. supercharged chasing the 3 vulnerable ghosts across the screen.
   - K.C. running terrified back in the opposite direction on a different horizontal line with the three hunting ghosts (Bit, Middie, Byte) pursuing right behind him.
-  - Repeats for at least 6 full cycles across varying horizontal lines before returning to a fresh procedural maze game pass.
-- **Starting Sequence Control**: Use `--intermission` or `--cutscene` to boot directly into the horizontal intermission animation, or `--game` to start directly in the maze. Sequences continue rotating automatically.
+  - Repeats for 6 full cycles (2 cycles in `--play` mode) across varying
+    horizontal lines before returning to a fresh procedural maze game pass.
+- **Starting Sequence Control**: Use `--intermission` or `--cutscene` to boot
+  directly into the horizontal intermission animation, or `--game` to start
+  directly in the maze. `--game` remains the sequence flag (pass `--play` for
+  manual control). Sequences continue rotating automatically.
 
 ### Inspecting Terminal Capabilities
 

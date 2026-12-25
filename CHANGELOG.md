@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Optional `--play` interactive mode to steer K.C. with the arrow keys (no
+  WASD), supporting buffered turns and instant 180-degree reversals. In
+  `--play` mode, `Esc`, `q`/`Q`, or `Ctrl+C` exits, mouse input is ignored
+  unless `-m`/`--mouse` is passed, `--game` remains the starting-sequence
+  flag, and intermission cutscenes are limited to 2 cycles (instead of 6).
 - `ACCESSIBILITY.md` documenting input, color-fallback, and motion controls alongside known limitations.
 - Automated weekly release PR workflow (`.github/workflows/weekly-release.yml`) and Release Cycle documentation in `CONTRIBUTING.md`.
 - Cross-platform (`macos-latest`, `windows-latest`) build and Clippy check matrix in `rust-app.yml`.
