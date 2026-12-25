@@ -101,7 +101,7 @@ impl IntermissionState {
         IntermissionState {
             phase: IntermissionPhase::KcChasingGhosts,
             cycle: 0,
-            target_cycles: target_cycles.max(6),
+            target_cycles: target_cycles.max(1),
             current_y,
             progress_x,
             speed,
@@ -628,6 +628,9 @@ pub struct ChaseSimulation {
     pub intermission: IntermissionState,
     pub levels_in_game_sequence: u32,
 
+    pub player_controlled: bool,
+    pub desired_dir: Option<Direction>,
+
     pub canvas_w: usize,
     pub canvas_h: usize,
 }
@@ -668,6 +671,8 @@ impl ChaseSimulation {
             sequence_mode,
             intermission,
             levels_in_game_sequence: 0,
+            player_controlled: false,
+            desired_dir: None,
             canvas_w,
             canvas_h,
         };
@@ -897,9 +902,156 @@ impl ChaseSimulation {
             .collect();
 
         self.kc = MazeEntity::new(kc_c, kc_r, Direction::Right, base_speed, &self.maze);
+        self.desired_dir = None;
         self.particles.clear();
         self.popups.clear();
         self.phase = Phase::ApproachingPellet;
+    }
+
+    /// Enable or disable manual player control (`--play` mode).
+    /// In player mode, intermission cutscenes are limited to 2 cycles.
+    pub fn set_player_mode(&mut self, enabled: bool) {
+        self.player_controlled = enabled;
+        self.desired_dir = None;
+        self.intermission.target_cycles = if enabled { 2 } else { 6 };
+    }
+
+    /// Check whether K.C. can step from `(kc.col, kc.row)` in `dir` (including warp tunnels).
+    fn can_kc_step(&self, dir: Direction) -> bool {
+        let warp_r = self.maze.warp_row.unwrap_or(self.maze.rows / 2) as i32;
+        if self.kc.row == warp_r
+            && ((self.kc.col == 0 && dir == Direction::Left)
+                || (self.kc.col == self.maze.cols as i32 - 1 && dir == Direction::Right))
+        {
+            return true;
+        }
+        let nc = self.kc.col + dir.dx();
+        let nr = self.kc.row + dir.dy();
+        self.maze.is_passable(nc, nr)
+    }
+
+    /// Queue a manual direction change from the player's arrow keys.
+    ///
+    /// - Ignored during frozen end-of-round phases (`GhostCatchKc`, `KcCheer`, `GhostDeath`).
+    /// - During `PelletChomp`, buffers `desired_dir` without mutating K.C.'s facing or tile coords.
+    /// - When centered at a tile, immediately steps in `dir` if passable.
+    /// - Mid-corridor or mid-warp, supports instant 180-degree reversal without teleporting `(col, row)`.
+    pub fn set_player_direction(&mut self, dir: Direction) {
+        if !self.player_controlled || self.sequence_mode != SequenceMode::Game {
+            return;
+        }
+
+        match self.phase {
+            Phase::GhostCatchKc { .. } | Phase::KcCheer { .. } | Phase::GhostDeath { .. } => {
+                return;
+            }
+            Phase::PelletChomp { .. } => {
+                self.desired_dir = Some(dir);
+                return;
+            }
+            _ => {}
+        }
+
+        if self.kc.warping {
+            // Emerging from the opposite warp edge: reverse immediately back into the tunnel.
+            if dir == self.kc.dir.opposite() {
+                let warp_r = self.maze.warp_row.unwrap_or(self.maze.rows / 2) as i32;
+                self.kc.warping = false;
+                self.kc.dir = dir;
+                self.kc.row = warp_r;
+                self.kc.target_row = warp_r;
+                if dir == Direction::Right {
+                    self.kc.col = self.maze.cols as i32 - 1;
+                    self.kc.target_col = self.maze.cols as i32;
+                } else {
+                    self.kc.col = 0;
+                    self.kc.target_col = -1;
+                }
+                self.desired_dir = None;
+                return;
+            }
+            self.desired_dir = Some(dir);
+            return;
+        }
+
+        let (cx, cy) = self
+            .maze
+            .tile_to_pixel(self.kc.col as f32, self.kc.row as f32);
+        let at_center = self.kc.target_col == self.kc.col
+            && self.kc.target_row == self.kc.row
+            && (self.kc.x - cx).abs() < 0.1
+            && (self.kc.y - cy).abs() < 0.1;
+
+        if at_center {
+            if self.can_kc_step(dir) {
+                self.kc.set_next_direction(dir, &self.maze);
+                self.desired_dir = None;
+                return;
+            }
+        } else if dir == self.kc.dir.opposite() {
+            // Instant 180-degree reversal mid-corridor.
+            // Determine the two corridor endpoints `(end_a, end_b)` where `end_b` is the
+            // current heading destination and `end_a` is the tile behind K.C.
+            let end_b = (self.kc.target_col, self.kc.target_row);
+            let end_a = if self.kc.col == end_b.0 && self.kc.row == end_b.1 {
+                (end_b.0 - self.kc.dir.dx(), end_b.1 - self.kc.dir.dy())
+            } else {
+                (self.kc.col, self.kc.row)
+            };
+
+            // Entering a warp tunnel (end_b is off-grid): head back to end_a (the edge tile).
+            if end_b.0 < 0 || end_b.0 >= self.maze.cols as i32 {
+                self.kc.col = end_a.0;
+                self.kc.row = end_a.1;
+                self.kc.target_col = end_a.0;
+                self.kc.target_row = end_a.1;
+            } else if end_a.0 < 0 || end_a.0 >= self.maze.cols as i32 {
+                // Reversing back into a warp tunnel: keep col on the edge tile so advance() wraps cleanly.
+                self.kc.col = end_b.0;
+                self.kc.row = end_b.1;
+                self.kc.target_col = end_a.0;
+                self.kc.target_row = end_a.1;
+            } else {
+                // Reverse destination to end_a, and keep logical (col, row) on whichever
+                // endpoint K.C. is physically closer to so we never teleport collisions.
+                let (ax, ay) = self.maze.tile_to_pixel(end_a.0 as f32, end_a.1 as f32);
+                let (bx, by) = self.maze.tile_to_pixel(end_b.0 as f32, end_b.1 as f32);
+                let dist_a_sq = (self.kc.x - ax).powi(2) + (self.kc.y - ay).powi(2);
+                let dist_b_sq = (self.kc.x - bx).powi(2) + (self.kc.y - by).powi(2);
+                if dist_b_sq < dist_a_sq {
+                    self.kc.col = end_b.0;
+                    self.kc.row = end_b.1;
+                } else {
+                    self.kc.col = end_a.0;
+                    self.kc.row = end_a.1;
+                }
+                self.kc.target_col = end_a.0;
+                self.kc.target_row = end_a.1;
+            }
+            self.kc.dir = dir;
+            self.desired_dir = None;
+            return;
+        }
+
+        self.desired_dir = Some(dir);
+    }
+
+    /// Steer K.C. at a tile center in `--play` mode using the buffered direction if passable,
+    /// otherwise continuing straight or stopping at a wall.
+    fn steer_kc_player(&mut self) {
+        if let Some(desired) = self.desired_dir
+            && self.can_kc_step(desired)
+        {
+            self.kc.set_next_direction(desired, &self.maze);
+            self.desired_dir = None;
+            return;
+        }
+        if self.can_kc_step(self.kc.dir) {
+            self.kc.set_next_direction(self.kc.dir, &self.maze);
+        } else {
+            self.kc.target_col = self.kc.col;
+            self.kc.target_row = self.kc.row;
+        }
     }
 
     /// Calculate dynamic pill speed based on how many pills remain in the maze.
@@ -1356,14 +1508,20 @@ impl ChaseSimulation {
         match next_phase {
             Phase::ApproachingPellet => {
                 self.kc.speed = base_speed;
-                if self.kc.advance(dt, &self.maze)
-                    && let Some((target_c, target_r, _)) =
+                if self.kc.advance(dt, &self.maze) {
+                    if self.player_controlled {
+                        self.steer_kc_player();
+                    } else if let Some((target_c, target_r, _)) =
                         self.nearest_active_pill(self.kc.col, self.kc.row)
-                    && let Some(next_dir) =
-                        self.maze
-                            .bfs_next_direction(self.kc.col, self.kc.row, target_c, target_r)
-                {
-                    self.kc.set_next_direction(next_dir, &self.maze);
+                        && let Some(next_dir) = self.maze.bfs_next_direction(
+                            self.kc.col,
+                            self.kc.row,
+                            target_c,
+                            target_r,
+                        )
+                    {
+                        self.kc.set_next_direction(next_dir, &self.maze);
+                    }
                 }
             }
 
@@ -1382,37 +1540,57 @@ impl ChaseSimulation {
                 self.kc.speed = ghost_speed * 1.25;
 
                 if self.kc.advance(dt, &self.maze) {
-                    // KC's first priority is always getting all the pills;
-                    // getting extra points from ghosts is a secondary opportunistic goal.
-                    let nearest_pill = self
-                        .nearest_active_pill(self.kc.col, self.kc.row)
-                        .map(|(c, r, _)| (c, r));
+                    if self.player_controlled {
+                        self.steer_kc_player();
+                    } else {
+                        // KC's first priority is always getting all the pills;
+                        // getting extra points from ghosts is a secondary opportunistic goal.
+                        let nearest_pill = self
+                            .nearest_active_pill(self.kc.col, self.kc.row)
+                            .map(|(c, r, _)| (c, r));
 
-                    let nearest_vulnerable = self
-                        .ghosts
-                        .iter()
-                        .filter(|g| {
-                            matches!(g.state, GhostState::Vulnerable | GhostState::Fading { .. })
-                        })
-                        .map(|g| {
-                            (
-                                g,
-                                (g.entity.col - self.kc.col).abs()
-                                    + (g.entity.row - self.kc.row).abs(),
-                            )
-                        })
-                        .min_by_key(|&(_, dist)| dist);
+                        let nearest_vulnerable = self
+                            .ghosts
+                            .iter()
+                            .filter(|g| {
+                                matches!(
+                                    g.state,
+                                    GhostState::Vulnerable | GhostState::Fading { .. }
+                                )
+                            })
+                            .map(|g| {
+                                (
+                                    g,
+                                    (g.entity.col - self.kc.col).abs()
+                                        + (g.entity.row - self.kc.row).abs(),
+                                )
+                            })
+                            .min_by_key(|&(_, dist)| dist);
 
-                    let (target, pursued_ghost_dir) = match (nearest_pill, nearest_vulnerable) {
-                        // Secondary goal: if a vulnerable ghost is closer than the nearest pill (or nearby <= 3 tiles),
-                        // take the opportunistic detour to score extra points!
-                        (Some((pc, pr)), Some((vg, g_dist)))
-                            if g_dist <= 3
-                                || (g_dist <= 6
-                                    && g_dist
-                                        < (pc - self.kc.col).abs() + (pr - self.kc.row).abs()) =>
-                        {
-                            (
+                        let (target, pursued_ghost_dir) = match (nearest_pill, nearest_vulnerable) {
+                            // Secondary goal: if a vulnerable ghost is closer than the nearest pill (or nearby <= 3 tiles),
+                            // take the opportunistic detour to score extra points!
+                            (Some((pc, pr)), Some((vg, g_dist)))
+                                if g_dist <= 3
+                                    || (g_dist <= 6
+                                        && g_dist
+                                            < (pc - self.kc.col).abs()
+                                                + (pr - self.kc.row).abs()) =>
+                            {
+                                (
+                                    Some(get_ghost_target_tile(
+                                        self.kc.col,
+                                        self.kc.row,
+                                        vg,
+                                        &self.maze,
+                                    )),
+                                    Some(vg.entity.dir),
+                                )
+                            }
+                            // First priority: always clear the pills!
+                            (Some(pill), _) => (Some(pill), None),
+                            // Fallback if no pills remain
+                            (None, Some((vg, _))) => (
                                 Some(get_ghost_target_tile(
                                     self.kc.col,
                                     self.kc.row,
@@ -1420,32 +1598,20 @@ impl ChaseSimulation {
                                     &self.maze,
                                 )),
                                 Some(vg.entity.dir),
-                            )
-                        }
-                        // First priority: always clear the pills!
-                        (Some(pill), _) => (Some(pill), None),
-                        // Fallback if no pills remain
-                        (None, Some((vg, _))) => (
-                            Some(get_ghost_target_tile(
-                                self.kc.col,
-                                self.kc.row,
-                                vg,
-                                &self.maze,
-                            )),
-                            Some(vg.entity.dir),
-                        ),
-                        (None, None) => (None, None),
-                    };
+                            ),
+                            (None, None) => (None, None),
+                        };
 
-                    if let Some((tc, tr)) = target {
-                        if let Some(next_dir) =
-                            self.maze
-                                .bfs_next_direction(self.kc.col, self.kc.row, tc, tr)
-                        {
-                            self.kc.set_next_direction(next_dir, &self.maze);
-                        } else if let Some(g_dir) = pursued_ghost_dir {
-                            // If already on the ghost's tile, charge forward in the ghost's direction without stalling
-                            self.kc.set_next_direction(g_dir, &self.maze);
+                        if let Some((tc, tr)) = target {
+                            if let Some(next_dir) =
+                                self.maze
+                                    .bfs_next_direction(self.kc.col, self.kc.row, tc, tr)
+                            {
+                                self.kc.set_next_direction(next_dir, &self.maze);
+                            } else if let Some(g_dir) = pursued_ghost_dir {
+                                // If already on the ghost's tile, charge forward in the ghost's direction without stalling
+                                self.kc.set_next_direction(g_dir, &self.maze);
+                            }
                         }
                     }
                 }
@@ -1472,35 +1638,55 @@ impl ChaseSimulation {
                 self.kc.speed = ghost_speed * 1.15;
 
                 if self.kc.advance(dt, &self.maze) {
-                    let nearest_pill = self
-                        .nearest_active_pill(self.kc.col, self.kc.row)
-                        .map(|(c, r, _)| (c, r));
+                    if self.player_controlled {
+                        self.steer_kc_player();
+                    } else {
+                        let nearest_pill = self
+                            .nearest_active_pill(self.kc.col, self.kc.row)
+                            .map(|(c, r, _)| (c, r));
 
-                    let nearest_vulnerable = self
-                        .ghosts
-                        .iter()
-                        .filter(|g| {
-                            matches!(g.state, GhostState::Vulnerable | GhostState::Fading { .. })
-                        })
-                        .map(|g| {
-                            (
-                                g,
-                                (g.entity.col - self.kc.col).abs()
-                                    + (g.entity.row - self.kc.row).abs(),
-                            )
-                        })
-                        .min_by_key(|&(_, dist)| dist);
+                        let nearest_vulnerable = self
+                            .ghosts
+                            .iter()
+                            .filter(|g| {
+                                matches!(
+                                    g.state,
+                                    GhostState::Vulnerable | GhostState::Fading { .. }
+                                )
+                            })
+                            .map(|g| {
+                                (
+                                    g,
+                                    (g.entity.col - self.kc.col).abs()
+                                        + (g.entity.row - self.kc.row).abs(),
+                                )
+                            })
+                            .min_by_key(|&(_, dist)| dist);
 
-                    let (target, pursued_ghost_dir) = match (nearest_pill, nearest_vulnerable) {
-                        // Secondary goal: if a vulnerable ghost is closer than the nearest pill (or nearby <= 3 tiles),
-                        // take the opportunistic detour to score extra points!
-                        (Some((pc, pr)), Some((vg, g_dist)))
-                            if g_dist <= 3
-                                || (g_dist <= 6
-                                    && g_dist
-                                        < (pc - self.kc.col).abs() + (pr - self.kc.row).abs()) =>
-                        {
-                            (
+                        let (target, pursued_ghost_dir) = match (nearest_pill, nearest_vulnerable) {
+                            // Secondary goal: if a vulnerable ghost is closer than the nearest pill (or nearby <= 3 tiles),
+                            // take the opportunistic detour to score extra points!
+                            (Some((pc, pr)), Some((vg, g_dist)))
+                                if g_dist <= 3
+                                    || (g_dist <= 6
+                                        && g_dist
+                                            < (pc - self.kc.col).abs()
+                                                + (pr - self.kc.row).abs()) =>
+                            {
+                                (
+                                    Some(get_ghost_target_tile(
+                                        self.kc.col,
+                                        self.kc.row,
+                                        vg,
+                                        &self.maze,
+                                    )),
+                                    Some(vg.entity.dir),
+                                )
+                            }
+                            // First priority: always clear the pills!
+                            (Some(pill), _) => (Some(pill), None),
+                            // Fallback if no pills remain
+                            (None, Some((vg, _))) => (
                                 Some(get_ghost_target_tile(
                                     self.kc.col,
                                     self.kc.row,
@@ -1508,31 +1694,19 @@ impl ChaseSimulation {
                                     &self.maze,
                                 )),
                                 Some(vg.entity.dir),
-                            )
-                        }
-                        // First priority: always clear the pills!
-                        (Some(pill), _) => (Some(pill), None),
-                        // Fallback if no pills remain
-                        (None, Some((vg, _))) => (
-                            Some(get_ghost_target_tile(
-                                self.kc.col,
-                                self.kc.row,
-                                vg,
-                                &self.maze,
-                            )),
-                            Some(vg.entity.dir),
-                        ),
-                        (None, None) => (None, None),
-                    };
+                            ),
+                            (None, None) => (None, None),
+                        };
 
-                    if let Some((tc, tr)) = target {
-                        if let Some(next_dir) =
-                            self.maze
-                                .bfs_next_direction(self.kc.col, self.kc.row, tc, tr)
-                        {
-                            self.kc.set_next_direction(next_dir, &self.maze);
-                        } else if let Some(g_dir) = pursued_ghost_dir {
-                            self.kc.set_next_direction(g_dir, &self.maze);
+                        if let Some((tc, tr)) = target {
+                            if let Some(next_dir) =
+                                self.maze
+                                    .bfs_next_direction(self.kc.col, self.kc.row, tc, tr)
+                            {
+                                self.kc.set_next_direction(next_dir, &self.maze);
+                            } else if let Some(g_dir) = pursued_ghost_dir {
+                                self.kc.set_next_direction(g_dir, &self.maze);
+                            }
                         }
                     }
                 }
@@ -1557,30 +1731,44 @@ impl ChaseSimulation {
                 self.kc.speed = ghost_speed;
 
                 if self.kc.advance(dt, &self.maze) {
-                    // Check if a hunting ghost is close by (< 4 tiles); if so, flee!
-                    let mut closest_ghost: Option<&MazeEntity> = None;
-                    let mut min_d = i32::MAX;
-                    for g in &self.ghosts {
-                        if matches!(g.state, GhostState::Hunting | GhostState::Patrolling) {
-                            let d = (g.entity.col - self.kc.col).abs()
-                                + (g.entity.row - self.kc.row).abs();
-                            if d < min_d {
-                                min_d = d;
-                                closest_ghost = Some(&g.entity);
+                    if self.player_controlled {
+                        self.steer_kc_player();
+                    } else {
+                        // Check if a hunting ghost is close by (< 4 tiles); if so, flee!
+                        let mut closest_ghost: Option<&MazeEntity> = None;
+                        let mut min_d = i32::MAX;
+                        for g in &self.ghosts {
+                            if matches!(g.state, GhostState::Hunting | GhostState::Patrolling) {
+                                let d = (g.entity.col - self.kc.col).abs()
+                                    + (g.entity.row - self.kc.row).abs();
+                                if d < min_d {
+                                    min_d = d;
+                                    closest_ghost = Some(&g.entity);
+                                }
                             }
                         }
-                    }
 
-                    if let Some(g_ent) = closest_ghost {
-                        if min_d < 4 {
-                            let flee = self.maze.flee_direction(
-                                self.kc.col,
-                                self.kc.row,
-                                g_ent.col,
-                                g_ent.row,
-                                self.kc.dir,
-                            );
-                            self.kc.set_next_direction(flee, &self.maze);
+                        if let Some(g_ent) = closest_ghost {
+                            if min_d < 4 {
+                                let flee = self.maze.flee_direction(
+                                    self.kc.col,
+                                    self.kc.row,
+                                    g_ent.col,
+                                    g_ent.row,
+                                    self.kc.dir,
+                                );
+                                self.kc.set_next_direction(flee, &self.maze);
+                            } else if let Some((target_c, target_r, _)) =
+                                self.nearest_active_pill(self.kc.col, self.kc.row)
+                                && let Some(next_dir) = self.maze.bfs_next_direction(
+                                    self.kc.col,
+                                    self.kc.row,
+                                    target_c,
+                                    target_r,
+                                )
+                            {
+                                self.kc.set_next_direction(next_dir, &self.maze);
+                            }
                         } else if let Some((target_c, target_r, _)) =
                             self.nearest_active_pill(self.kc.col, self.kc.row)
                             && let Some(next_dir) = self.maze.bfs_next_direction(
@@ -1592,16 +1780,6 @@ impl ChaseSimulation {
                         {
                             self.kc.set_next_direction(next_dir, &self.maze);
                         }
-                    } else if let Some((target_c, target_r, _)) =
-                        self.nearest_active_pill(self.kc.col, self.kc.row)
-                        && let Some(next_dir) = self.maze.bfs_next_direction(
-                            self.kc.col,
-                            self.kc.row,
-                            target_c,
-                            target_r,
-                        )
-                    {
-                        self.kc.set_next_direction(next_dir, &self.maze);
                     }
                 }
 
@@ -3078,5 +3256,189 @@ mod tests {
         sim.phase = Phase::GhostCatchKc { timer: 0.01 };
         sim.update(0.02);
         assert_eq!(sim.sequence_mode, SequenceMode::Intermission);
+    }
+
+    #[test]
+    fn test_play_mode_limits_intermission_to_two_cycles() {
+        let mut sim = ChaseSimulation::new_with_sequence(100, 50, StartSequence::Intermission);
+        sim.set_player_mode(true);
+        assert!(sim.player_controlled);
+        assert_eq!(sim.intermission.target_cycles, 2);
+
+        let mut steps = 0;
+        while sim.sequence_mode == SequenceMode::Intermission && steps < 10000 {
+            sim.update(0.05);
+            steps += 1;
+        }
+        assert_eq!(sim.sequence_mode, SequenceMode::Game);
+        assert_eq!(sim.intermission.cycle, 2);
+    }
+
+    #[test]
+    fn test_play_mode_instant_180_reversal_mid_corridor() {
+        let mut sim = ChaseSimulation::new_with_sequence(100, 50, StartSequence::Game);
+        sim.set_player_mode(true);
+
+        // Find a tile with a passable neighbor in some direction so KC is moving mid-corridor.
+        let mut found = None;
+        for r in 1..(sim.maze.rows as i32 - 1) {
+            for c in 1..(sim.maze.cols as i32 - 1) {
+                if sim.maze.is_passable(c, r) && sim.maze.is_passable(c + 1, r) {
+                    found = Some((c, r));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (c, r) = found.expect("maze should have two adjacent passable horizontal tiles");
+        sim.kc = MazeEntity::new(c, r, Direction::Right, 45.0, &sim.maze);
+        sim.kc.set_next_direction(Direction::Right, &sim.maze);
+        assert_eq!(sim.kc.target_col, c + 1);
+
+        // Move 1 pixel past (c, r) — still closer to (c, r) than (c + 1, r).
+        sim.kc.x += 1.0;
+
+        // Press Left mid-corridor -> reverses toward (c, r) WITHOUT teleporting logical col to c + 1.
+        sim.set_player_direction(Direction::Left);
+        assert_eq!(sim.kc.dir, Direction::Left);
+        assert_eq!(sim.kc.col, c);
+        assert_eq!(sim.kc.target_col, c);
+        assert_eq!(sim.desired_dir, None);
+
+        // Press Right immediately again before reaching (c, r) -> reverses back toward (c + 1, r).
+        sim.set_player_direction(Direction::Right);
+        assert_eq!(sim.kc.dir, Direction::Right);
+        assert_eq!(sim.kc.col, c);
+        assert_eq!(sim.kc.target_col, c + 1);
+    }
+
+    #[test]
+    fn test_play_mode_frozen_phases_do_not_mutate_kc() {
+        let mut sim = ChaseSimulation::new_with_sequence(100, 50, StartSequence::Game);
+        sim.set_player_mode(true);
+        let orig_dir = sim.kc.dir;
+        let orig_col = sim.kc.col;
+        let orig_target = sim.kc.target_col;
+
+        sim.phase = Phase::GhostCatchKc { timer: 0.5 };
+        sim.set_player_direction(orig_dir.opposite());
+        assert_eq!(sim.kc.dir, orig_dir);
+        assert_eq!(sim.kc.col, orig_col);
+        assert_eq!(sim.kc.target_col, orig_target);
+        assert_eq!(sim.desired_dir, None);
+
+        sim.phase = Phase::KcCheer {
+            timer: 0.5,
+            cheer_time: 1.0,
+        };
+        sim.set_player_direction(orig_dir.opposite());
+        assert_eq!(sim.kc.dir, orig_dir);
+        assert_eq!(sim.desired_dir, None);
+
+        // During PelletChomp, buffer desired_dir without mutating kc.dir/coords.
+        sim.phase = Phase::PelletChomp { timer: 0.3 };
+        sim.set_player_direction(orig_dir.opposite());
+        assert_eq!(sim.kc.dir, orig_dir);
+        assert_eq!(sim.kc.col, orig_col);
+        assert_eq!(sim.desired_dir, Some(orig_dir.opposite()));
+    }
+
+    #[test]
+    fn test_play_mode_warp_tunnel_reversals() {
+        let mut sim = ChaseSimulation::new_with_sequence(100, 50, StartSequence::Game);
+        sim.set_player_mode(true);
+        let warp_r = sim.maze.warp_row.unwrap_or(sim.maze.rows / 2) as i32;
+
+        // Entering left warp tunnel (warping == false, target_col == -1), then reversing Right,
+        // and immediately reversing back Left while x < 0.0 (closer to -0.5 * cell_w).
+        sim.kc = MazeEntity::new(0, warp_r, Direction::Left, 45.0, &sim.maze);
+        sim.kc.set_next_direction(Direction::Left, &sim.maze);
+        sim.kc.x = -0.3 * sim.maze.cell_w;
+        assert_eq!(sim.kc.target_col, -1);
+        sim.set_player_direction(Direction::Right);
+        assert_eq!(sim.kc.dir, Direction::Right);
+        assert_eq!(sim.kc.col, 0);
+        assert_eq!(sim.kc.target_col, 0);
+        assert!(!sim.kc.warping);
+
+        sim.set_player_direction(Direction::Left);
+        assert_eq!(sim.kc.dir, Direction::Left);
+        assert_eq!(sim.kc.col, 0);
+        assert_eq!(sim.kc.target_col, -1);
+        assert!(!sim.kc.warping);
+
+        // Mirror on right warp tunnel: Right -> Left -> Right while x > canvas_w.
+        let right_col = sim.maze.cols as i32 - 1;
+        let canvas_w = sim.maze.cols as f32 * sim.maze.cell_w;
+        sim.kc = MazeEntity::new(right_col, warp_r, Direction::Right, 45.0, &sim.maze);
+        sim.kc.set_next_direction(Direction::Right, &sim.maze);
+        sim.kc.x = canvas_w + 0.3 * sim.maze.cell_w;
+        assert_eq!(sim.kc.target_col, sim.maze.cols as i32);
+        sim.set_player_direction(Direction::Left);
+        assert_eq!(sim.kc.col, right_col);
+        assert_eq!(sim.kc.target_col, right_col);
+        sim.set_player_direction(Direction::Right);
+        assert_eq!(sim.kc.dir, Direction::Right);
+        assert_eq!(sim.kc.col, right_col);
+        assert_eq!(sim.kc.target_col, sim.maze.cols as i32);
+
+        // Emerging from right warp tunnel (warping == true, dir == Left), then reversing Right.
+        sim.kc.warping = true;
+        sim.kc.dir = Direction::Left;
+        sim.kc.col = sim.maze.cols as i32 - 1;
+        sim.kc.row = warp_r;
+        sim.set_player_direction(Direction::Right);
+        assert!(!sim.kc.warping);
+        assert_eq!(sim.kc.dir, Direction::Right);
+        assert_eq!(sim.kc.col, sim.maze.cols as i32 - 1);
+        assert_eq!(sim.kc.target_col, sim.maze.cols as i32);
+    }
+
+    #[test]
+    fn test_play_mode_turn_buffering_and_wall_stop() {
+        let mut sim = ChaseSimulation::new_with_sequence(100, 50, StartSequence::Game);
+        sim.set_player_mode(true);
+
+        // Find a tile (c, r) where Right leads to (c + 1, r) and (c + 1, r) can turn Down.
+        let mut corner = None;
+        for r in 1..(sim.maze.rows as i32 - 2) {
+            for c in 1..(sim.maze.cols as i32 - 2) {
+                if sim.maze.is_passable(c, r)
+                    && sim.maze.is_passable(c + 1, r)
+                    && sim.maze.is_passable(c + 1, r + 1)
+                {
+                    corner = Some((c, r));
+                    break;
+                }
+            }
+            if corner.is_some() {
+                break;
+            }
+        }
+        let (c, r) = corner.expect("maze should have a right-then-down corner");
+        sim.kc = MazeEntity::new(c, r, Direction::Right, 45.0, &sim.maze);
+        sim.kc.set_next_direction(Direction::Right, &sim.maze);
+
+        // Buffer Down while still approaching (c + 1, r)
+        sim.set_player_direction(Direction::Down);
+        assert_eq!(sim.desired_dir, Some(Direction::Down));
+
+        // Simulate arriving at (c + 1, r) and calling steer_kc_player()
+        sim.kc.col = c + 1;
+        sim.kc.row = r;
+        sim.steer_kc_player();
+        assert_eq!(sim.kc.dir, Direction::Down);
+        assert_eq!(sim.kc.target_col, c + 1);
+        assert_eq!(sim.kc.target_row, r + 1);
+        assert_eq!(sim.desired_dir, None);
+
+        // Also verify K.C. stops cleanly when facing a wall with no passable buffered turn.
+        sim.kc = MazeEntity::new(1, 1, Direction::Up, 45.0, &sim.maze);
+        sim.desired_dir = None;
+        sim.steer_kc_player();
+        assert_eq!(sim.kc.target_col, 1);
+        assert_eq!(sim.kc.target_row, 1);
     }
 }

@@ -1,3 +1,4 @@
+use crate::maze::Direction;
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind},
@@ -84,19 +85,54 @@ pub struct InputWatcher {
     initial_mouse_pos: Option<(u16, u16)>,
     exit_on_keyboard: bool,
     exit_on_mouse: bool,
+    play_mode: bool,
 }
 
 impl InputWatcher {
+    #[cfg(test)]
     pub fn new(exit_on_keyboard: bool, exit_on_mouse: bool) -> Self {
+        Self::new_with_play_mode(exit_on_keyboard, exit_on_mouse, false)
+    }
+
+    /// Create an `InputWatcher` with optional `--play` mode (arrow keys steer, Esc/q/Ctrl+C exit).
+    pub fn new_with_play_mode(
+        exit_on_keyboard: bool,
+        exit_on_mouse: bool,
+        play_mode: bool,
+    ) -> Self {
         InputWatcher {
             start_time: Instant::now(),
             initial_mouse_pos: None,
             exit_on_keyboard,
             exit_on_mouse,
+            play_mode,
         }
     }
 
+    /// Translate a keyboard event into a `PollResult` according to `--play` or screensaver mode.
     pub fn handle_key_event(&self, key_event: event::KeyEvent) -> PollResult {
+        if self.play_mode {
+            if key_event.modifiers.contains(event::KeyModifiers::CONTROL)
+                && matches!(
+                    key_event.code,
+                    event::KeyCode::Char('c') | event::KeyCode::Char('C')
+                )
+            {
+                return PollResult::Exit("Ctrl+C pressed".into());
+            }
+            return match key_event.code {
+                event::KeyCode::Up => PollResult::Move(Direction::Up),
+                event::KeyCode::Down => PollResult::Move(Direction::Down),
+                event::KeyCode::Left => PollResult::Move(Direction::Left),
+                event::KeyCode::Right => PollResult::Move(Direction::Right),
+                event::KeyCode::Esc => PollResult::Exit("Escape pressed".into()),
+                event::KeyCode::Char('q') | event::KeyCode::Char('Q') => {
+                    PollResult::Exit("Quit key pressed".into())
+                }
+                _ => PollResult::Ignored,
+            };
+        }
+
         // If keyboard exit is enabled, any key press exits the screensaver
         if self.exit_on_keyboard {
             return PollResult::Exit(format!("Key {:?} pressed", key_event.code));
@@ -121,6 +157,7 @@ impl InputWatcher {
 
     /// Check for input events. Returns:
     /// - Ok(Some(PollResult::Exit(...))) if an exit trigger occurred
+    /// - Ok(Some(PollResult::Move(dir))) if a directional key was pressed in `--play` mode
     /// - Ok(Some(PollResult::Resize(...))) if a terminal resize occurred
     /// - Ok(Some(PollResult::Ignored)) if an event was handled/ignored
     /// - Ok(None) if no event occurred within timeout
@@ -198,6 +235,8 @@ impl InputWatcher {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PollResult {
     Exit(String),
+    /// Directional input from arrow keys in `--play` mode.
+    Move(Direction),
     Resize(u16, u16),
     Ignored,
 }
@@ -241,5 +280,65 @@ mod tests {
             PollResult::Exit(_)
         ));
         assert!(matches!(watcher.handle_key_event(esc), PollResult::Exit(_)));
+    }
+
+    #[test]
+    fn test_input_watcher_play_mode_arrows_only_and_exit_keys() {
+        let watcher = InputWatcher::new_with_play_mode(false, false, true);
+
+        assert_eq!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            PollResult::Move(Direction::Up)
+        );
+        assert_eq!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            PollResult::Move(Direction::Down)
+        );
+        assert_eq!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            PollResult::Move(Direction::Left)
+        );
+        assert_eq!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+            PollResult::Move(Direction::Right)
+        );
+
+        // WASD and random keys are ignored in --play mode
+        for code in [
+            KeyCode::Char('w'),
+            KeyCode::Char('a'),
+            KeyCode::Char('s'),
+            KeyCode::Char('d'),
+            KeyCode::Char('W'),
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+        ] {
+            assert_eq!(
+                watcher.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE)),
+                PollResult::Ignored
+            );
+        }
+
+        // Esc, q/Q, and Ctrl+C exit
+        assert!(matches!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            PollResult::Exit(_)
+        ));
+        assert!(matches!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            PollResult::Exit(_)
+        ));
+        assert!(matches!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE)),
+            PollResult::Exit(_)
+        ));
+        assert!(matches!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            PollResult::Exit(_)
+        ));
+        assert!(matches!(
+            watcher.handle_key_event(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL)),
+            PollResult::Exit(_)
+        ));
     }
 }

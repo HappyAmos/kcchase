@@ -23,10 +23,12 @@ cli:
   option_mouse: "    -m, --mouse              Exit on mouse movement only (ignores keyboard, except Ctrl+C/Esc)"
   option_intermission: "    --intermission, --cutscene Start with the intermission animation sequence"
   option_game: "    --game                     Start with the game sequence (default)"
+  option_play: "    --play                     Take manual control of K.C. with the arrow keys"
   option_sequence: "    --sequence <MODE>          Select starting sequence: game (default), intermission"
   exit_header: "EXIT:"
   exit_line_1: "    Press any key or move the mouse to exit the screensaver."
   exit_line_2: "    Use --keyboard or --mouse to restrict the exit trigger."
+  exit_line_3: "    In --play mode, use arrow keys to steer and Esc, q, or Ctrl+C to exit."
   unknown_sequence: "Unknown sequence mode '{mode}'. Options: game, intermission"
   unknown_color: "Unknown color mode '{mode}'. Options: truecolor, 256, 16, 8"
 
